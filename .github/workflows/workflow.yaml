@@ -1,0 +1,122 @@
+name: Verificar main
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  merge_group:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Validação do STI
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verificar arquivos sensíveis e credenciais nos commits
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
+          HEAD: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha || github.sha }}
+        run: |
+          set -euo pipefail
+          range="$HEAD"
+          if [[ -n "$BASE" && ! "$BASE" =~ ^0+$ ]]; then
+            range="$BASE..$HEAD"
+          fi
+
+          # Inclui arquivos adicionados e depois removidos em outro commit do envio.
+          git log -m --root --no-renames --diff-filter=AMT --format= --name-only -z "$range" > "$RUNNER_TEMP/paths"
+          export RANGE="$range"
+          python3 - <<'PY'
+          import fnmatch, os, pathlib, sys
+          paths = pathlib.Path(os.environ["RUNNER_TEMP"], "paths").read_bytes().split(b"\0")
+          patterns = (".env", ".env.*", "*.pem", "*.key", "*.p12", "*.pfx", "id_rsa",
+                      "id_ed25519", "id_ecdsa", "*.db", "*.db-*", "*.sqlite", "*.sqlite3",
+                      "*.sqlite-*", "*.sqlite3-*", ".npmrc")
+          bad = set()
+          for raw in filter(None, paths):
+              path = os.fsdecode(raw)
+              name = pathlib.PurePosixPath(path).name.lower()
+              if name != ".env.example" and any(fnmatch.fnmatchcase(name, p) for p in patterns):
+                  bad.add(path)
+          for path in sorted(bad):
+              print("Arquivo sensível incluído no histórico:", ascii(path))
+          if bad:
+              sys.exit("Remova esses arquivos dos commits enviados e use configurações locais ou secrets.")
+          PY
+
+          cat > "$RUNNER_TEMP/sti-gitleaks.toml" <<'TOML'
+          [extend]
+          useDefault = true
+          [[rules]]
+          id = "sti-credencial-literal"
+          description = "Credencial de infraestrutura, autenticação ou IA escrita diretamente no arquivo"
+          regex = '''(?im)(?:^[ \t]*(?:(?:export|const|let|var)[ \t]+)?|[{,][ \t]*)["']?\b(?:vps[_-]?(?:pass(?:word)?|senha)|senha[_-]?vps|ssh[_-]?password|jwt[_-]?(?:secret|signing[_-]?key)|(?:openai|gemini|anthropic)[_-]?api[_-]?key|initial_admin_password)["']?[ \t]*[:=][ \t]*["']?([^\s"'#$`{};,][^\s"'#`{},;]*)'''
+          secretGroup = 1
+          [rules.allowlist]
+          regexTarget = "secret"
+          regexes = ['''^(?:process\.env\.|os\.environ|os\.getenv\(|secrets\.|env\.)''', '''^(?:null|undefined)$''']
+          TOML
+          touch "$RUNNER_TEMP/report.json"
+          chmod 666 "$RUNNER_TEMP/report.json"
+          result=0
+          docker run --rm --network none -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0=/repo -v "$PWD:/repo:ro" \
+            -v "$RUNNER_TEMP/sti-gitleaks.toml:/config.toml:ro" \
+            -v "$RUNNER_TEMP/report.json:/report.json" \
+            ghcr.io/gitleaks/gitleaks:v8.24.3 git /repo --config=/config.toml \
+            --log-opts="$RANGE -m --root" --gitleaks-ignore-path=/dev/null --ignore-gitleaks-allow \
+            --redact=100 --report-format=json --report-path=/report.json --exit-code=42 || result=$?
+          if [[ "$result" == 42 ]]; then
+            python3 - <<'PY'
+          import json, os, pathlib
+          for finding in json.loads(pathlib.Path(os.environ["RUNNER_TEMP"], "report.json").read_text()):
+              print("Credencial detectada:", finding["RuleID"], ascii(finding["File"]),
+                    "linha", finding["StartLine"], "commit", finding["Commit"][:12])
+          PY
+            echo "::error::Remova a credencial dos commits indicados e substitua qualquer segredo exposto."
+          fi
+          exit "$result"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Lint e tipos
+        run: npm run lint
+      - name: Build de produção
+        run: npm run build
+      - name: Testar inicialização da aplicação e resposta da API
+        env:
+          NODE_ENV: production
+        run: |
+          set -euo pipefail
+          export JWT_SECRET="$(openssl rand -hex 32)"
+          export DB_PATH="$RUNNER_TEMP/sti-ci.sqlite"
+          npm run dev > "$RUNNER_TEMP/sti-run.log" 2>&1 &
+          server=$!
+          trap 'kill "$server" 2>/dev/null || true' EXIT
+          for attempt in {1..45}; do
+            if ! kill -0 "$server" 2>/dev/null; then
+              echo "::error::O servidor encerrou durante a inicialização."
+              exit 1
+            fi
+            code=$(curl -s --max-time 2 -o "$RUNNER_TEMP/api.json" -w '%{http_code}' http://127.0.0.1:3000/api/projects) || code=000
+            if [[ "$code" == 401 ]] && jq -e '.message == "Não autorizado"' "$RUNNER_TEMP/api.json" >/dev/null; then
+              curl -fsS http://127.0.0.1:3000/ | grep -q 'id="root"'
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "::error::O STI não respondeu com a página compilada e a API autenticada no prazo esperado."
+          exit 1
